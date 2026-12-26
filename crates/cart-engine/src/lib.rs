@@ -4,5 +4,6 @@ pub mod compat;
 pub mod cuda;
 pub mod grammar;
 pub mod kernels;
+pub mod multiplane;
 pub mod tbase;
 pub mod tokenizer;

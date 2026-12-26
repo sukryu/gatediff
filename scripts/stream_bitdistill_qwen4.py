@@ -284,7 +284,7 @@ class GPUCodec:
             sc_b, sc_v = self.quantize_ue4m3(s.squeeze(-1) / s_mat.view(B, 1))  # [B, NG]
             eff_s = (sc_v * s_mat.view(B, 1)).unsqueeze(-1)
             q_int = torch.round(x / eff_s.clamp(min=1e-12)).clamp(-4, 4).to(torch.int8)
-            recon = (q_int.float() * eff_s).reshape(B, rows, cols)
+            recon = ((q_int.float() * sc_v.unsqueeze(-1)) * s_mat.view(B, 1, 1)).reshape(B, rows, cols)
 
         # Repeat group UE4M3 scale across (group_size // 16) sub-blocks of 16 weights
         rep = group_size // 16

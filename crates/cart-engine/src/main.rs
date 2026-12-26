@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use cart_engine::bitnet::{BitNetEngine, DevicePreference};
 use cart_engine::kernels::probe_cuda_driver;
+use cart_engine::multiplane::{verify_real_layer_fixture, CudaMultiPlaneEngine};
 use cart_engine::tbase::{default_nano_tbase_path, load_tbase};
 use clap::{Parser, Subcommand};
 
@@ -45,6 +46,13 @@ enum Commands {
         max_tokens: usize,
         #[arg(long, env = "CART_DEVICE", default_value = "auto")]
         device: String,
+    },
+    /// Run real-GPU PTX 7.5 micro-benchmarks for Online H_128 + 2-Plane 3:1 + 4-Plane Core kernels
+    BenchV2,
+    /// Verify standalone CPU AVX2 + GPU PTX 7.5 parity on a real-weight CV2F0001 layer fixture
+    VerifyFixture {
+        /// Path to CV2F0001 binary fixture exported from real model weights
+        fixture: PathBuf,
     },
 }
 
@@ -292,6 +300,18 @@ fn main() -> Result<()> {
                     amn.wipe_ms, amn.residual_trit_sum
                 );
             }
+            Ok(())
+        }
+        Commands::BenchV2 => {
+            let eng = CudaMultiPlaneEngine::try_new()?
+                .context("CUDA driver (libcuda.so.1) unavailable for bench-v2")?;
+            let res = eng.bench_v2_kernels()?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Commands::VerifyFixture { fixture } => {
+            let res = verify_real_layer_fixture(&fixture)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
     }
