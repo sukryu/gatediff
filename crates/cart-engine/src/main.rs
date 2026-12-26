@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use cart_engine::bitnet::{BitNetEngine, DevicePreference};
 use cart_engine::kernels::probe_cuda_driver;
 use cart_engine::multiplane::{verify_real_layer_fixture, CudaMultiPlaneEngine};
+use cart_engine::qwen2_v2::{load_tbase2, run_qwen2_v2_prompt};
 use cart_engine::tbase::{default_nano_tbase_path, load_tbase};
 use clap::{Parser, Subcommand};
 
@@ -53,6 +54,20 @@ enum Commands {
     VerifyFixture {
         /// Path to CV2F0001 binary fixture exported from real model weights
         fixture: PathBuf,
+    },
+    /// Run full-model zero-multiply Qwen2V2 (4P Core + 2P 3:1 + Online H_128) inference from .tbase2
+    PromptV2 {
+        prompt: String,
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = 96)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 512)]
+        max_seq: usize,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        check_logits: Option<PathBuf>,
     },
 }
 
@@ -312,6 +327,32 @@ fn main() -> Result<()> {
         Commands::VerifyFixture { fixture } => {
             let res = verify_real_layer_fixture(&fixture)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Commands::PromptV2 {
+            prompt,
+            model,
+            max_tokens,
+            max_seq,
+            raw,
+            check_logits,
+        } => {
+            let loaded = load_tbase2(&model)?;
+            let (rec, parity) = run_qwen2_v2_prompt(
+                &loaded,
+                &prompt,
+                max_tokens,
+                max_seq,
+                raw,
+                check_logits.as_deref(),
+            )?;
+            let out = serde_json::json!({
+                "model_id": loaded.manifest.model_id,
+                "effective_bpw": loaded.manifest.effective_bpw,
+                "receipt": rec,
+                "parity": parity,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
     }

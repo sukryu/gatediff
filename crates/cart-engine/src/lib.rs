@@ -5,5 +5,6 @@ pub mod cuda;
 pub mod grammar;
 pub mod kernels;
 pub mod multiplane;
+pub mod qwen2_v2;
 pub mod tbase;
 pub mod tokenizer;

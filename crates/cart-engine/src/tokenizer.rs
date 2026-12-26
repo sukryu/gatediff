@@ -86,9 +86,23 @@ impl BpeTokenizer {
         )
         .map_err(|e| anyhow!("invalid BPE regex: {e}"))?;
 
-        let bos_id = *encoder.get("<|begin_of_text|>").unwrap_or(&128_000);
-        let eos_id = *encoder.get("<|end_of_text|>").unwrap_or(&128_001);
-        let eot_id = *encoder.get("<|eot_id|>").unwrap_or(&128_009);
+        let bos_id = encoder
+            .get("<|begin_of_text|>")
+            .or_else(|| encoder.get("<|endoftext|>"))
+            .copied()
+            .unwrap_or(128_000);
+        let eos_id = encoder
+            .get("<|end_of_text|>")
+            .or_else(|| encoder.get("<|im_end|>"))
+            .or_else(|| encoder.get("<|endoftext|>"))
+            .copied()
+            .unwrap_or(128_001);
+        let eot_id = encoder
+            .get("<|eot_id|>")
+            .or_else(|| encoder.get("<|im_end|>"))
+            .or_else(|| encoder.get("<|endoftext|>"))
+            .copied()
+            .unwrap_or(128_009);
 
         Ok(Self {
             encoder,

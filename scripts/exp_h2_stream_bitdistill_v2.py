@@ -262,7 +262,12 @@ class HadamardFrozenTernaryLinear(nn.Module):
 
 @torch.no_grad()
 def quant_gptq_ternary(
-    W: torch.Tensor, X_cpu: torch.Tensor, g: int = 128, planes: int = 1, damp_ratio: float = 0.01
+    W: torch.Tensor,
+    X_cpu: torch.Tensor,
+    g: int = 128,
+    planes: int = 1,
+    damp_ratio: float = 0.01,
+    ecsq_step_mult: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     out_f, in_f = W.shape
     dev = W.device
@@ -294,6 +299,8 @@ def quant_gptq_ternary(
                 t = torch.where(ax > 0.5 * a, torch.sign(W_blk), torch.zeros_like(W_blk))
                 nz = (t != 0).float().sum(dim=-1, keepdim=True).clamp(min=1.0)
                 a = ((ax * (t != 0)).sum(dim=-1, keepdim=True) / nz).clamp(min=1e-8)
+        elif ecsq_step_mult > 0.0:
+            a = (W_blk.pow(2).mean(dim=-1, keepdim=True).sqrt() * ecsq_step_mult).clamp(min=1e-8)
         else:
             a = (W_blk.abs().amax(dim=-1, keepdim=True) / 4.0).clamp(min=1e-8)
             for _ in range(4):
@@ -409,6 +416,7 @@ def run_1block_domino_stream(
     mlp_planes: int,
     dev: torch.device,
     tail_steps: int = 40,
+    ecsq_step_mult: float = 0.0,
 ) -> Dict[str, Any]:
     """True O(1)-VRAM 1-block-at-a-time Cross-Layer Domino Stream-BitDistill v2."""
     t0 = time.perf_counter()
@@ -432,6 +440,7 @@ def run_1block_domino_stream(
     layer_coss: List[float] = []
     core_params = 0
     mlp_params = 0
+    ecsq_hist = torch.zeros(9, dtype=torch.int64)
 
     for l in range(num_layers):
         layer = model.model.layers[l].to(dev)
@@ -499,8 +508,8 @@ def run_1block_domino_stream(
                 X_mlp_r_chunks.append(apply_hadamard(xb, H_128).to(torch.float16).cpu())
         X_mlp_r_cpu = torch.cat(X_mlp_r_chunks, dim=0)
 
-        fg = quant_gptq_ternary(apply_hadamard(Wg, H_128), X_mlp_r_cpu, GROUP_SIZE, planes=mlp_planes)
-        fu = quant_gptq_ternary(apply_hadamard(Wu, H_128), X_mlp_r_cpu, GROUP_SIZE, planes=mlp_planes)
+        fg = quant_gptq_ternary(apply_hadamard(Wg, H_128), X_mlp_r_cpu, GROUP_SIZE, planes=mlp_planes, ecsq_step_mult=ecsq_step_mult)
+        fu = quant_gptq_ternary(apply_hadamard(Wu, H_128), X_mlp_r_cpu, GROUP_SIZE, planes=mlp_planes, ecsq_step_mult=ecsq_step_mult)
         qWg = dequant_mat(*fg, GROUP_SIZE)
         qWu = dequant_mat(*fu, GROUP_SIZE)
 
@@ -525,7 +534,10 @@ def run_1block_domino_stream(
             A.diagonal().add_(lam)
             Wd_star = torch.linalg.solve(A, rhs + lam * Wd.T).T
         Hs_r_cpu = torch.cat(Hs_r_chunks, dim=0)
-        fd = quant_gptq_ternary(apply_hadamard(Wd_star, H_128), Hs_r_cpu, GROUP_SIZE, planes=mlp_planes)
+        fd = quant_gptq_ternary(apply_hadamard(Wd_star, H_128), Hs_r_cpu, GROUP_SIZE, planes=mlp_planes, ecsq_step_mult=ecsq_step_mult)
+        if ecsq_step_mult > 0.0:
+            for q_t in (fg[0], fu[0], fd[0]):
+                ecsq_hist += torch.bincount((q_t.reshape(-1).to(torch.int64) + 4).clamp(0, 8), minlength=9).cpu()
 
         layer.mlp.gate_proj = HadamardFrozenTernaryLinear(*fg, H_128, planes=mlp_planes, group_size=GROUP_SIZE, bias=layer.mlp.gate_proj.bias).to(dev)
         layer.mlp.up_proj = HadamardFrozenTernaryLinear(*fu, H_128, planes=mlp_planes, group_size=GROUP_SIZE, bias=layer.mlp.up_proj.bias).to(dev)
@@ -616,12 +628,21 @@ def run_1block_domino_stream(
 
     # Exact bpw calculations (dense + projected 35B MoE where MLPs/Experts = 93.4%, Core = 6.6%)
     bpw_core = 4 * 1.60 + 0.0156
-    bpw_mlp = (1.60 if mlp_planes == 1 else 3.20) + 16.0 / GROUP_SIZE
+    ecsq_shannon_bpw = None
+    if ecsq_step_mult > 0.0 and int(ecsq_hist.sum().item()) > 0:
+        probs = ecsq_hist[ecsq_hist > 0].double() / float(ecsq_hist.sum().item())
+        h_trit = float(-(probs * torch.log2(probs)).sum().item())
+        ecsq_shannon_bpw = round(h_trit + 8.0 / GROUP_SIZE, 4)
+        bpw_mlp = h_trit + 8.0 / GROUP_SIZE
+    else:
+        bpw_mlp = (1.60 if mlp_planes == 1 else 3.20) + 16.0 / GROUP_SIZE
     dense_bpw = (core_params * bpw_core + mlp_params * bpw_mlp) / max(1, core_params + mlp_params)
     moe35b_bpw = 0.066 * bpw_core + 0.934 * bpw_mlp
 
     return {
         "mlp_planes": mlp_planes,
+        "ecsq_step_mult": ecsq_step_mult,
+        "ecsq_mlp_shannon_bpw_fp8sc": ecsq_shannon_bpw,
         "core_planes": 4,
         "tie_word_embeddings": tied,
         "core_params": core_params,
@@ -718,6 +739,8 @@ def main() -> None:
     ap.add_argument("--mlp-planes", choices=["1", "2", "both"], default="both")
     ap.add_argument("--max-calib-tokens", type=int, default=16384)
     ap.add_argument("--tail-steps", type=int, default=40)
+    ap.add_argument("--ecsq-step-mult", type=float, default=0.0)
+    ap.add_argument("--skip-baselines", action="store_true")
     ap.add_argument("--eval-coding", action="store_true")
     ap.add_argument("--out-json", type=Path, required=True)
     args = ap.parse_args()
@@ -734,34 +757,37 @@ def main() -> None:
     }
 
     # 1. BF16 Original Baseline
-    print("\n--- [1] BF16 Original Baseline ---", flush=True)
-    m_bf16 = AutoModelForCausalLM.from_pretrained(args.model, local_files_only=True, dtype=torch.bfloat16)
-    r_bf16 = eval_model_full(m_bf16, tok, dev, args.eval_coding)
-    report["runs"]["bf16_original"] = r_bf16
-    print(f"  BF16 Held-Out PPL={r_bf16['held_out_ppl']} | coding={r_bf16.get('coding_10', {}).get('pass', '-')}", flush=True)
-    del m_bf16
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    # 2. Naive 1-Plane PTQ Baseline (only when eval_coding to keep 0.8B fast since 0.8B already has 363M baseline)
-    if args.eval_coding:
-        print("\n--- [2] Naive 1-Plane PTQ Baseline (1.66 bpw, unrotated) ---", flush=True)
-        m_ptq = AutoModelForCausalLM.from_pretrained(args.model, local_files_only=True, dtype=torch.bfloat16)
-        quant_naive_1p_model(m_ptq, dev)
-        r_ptq = eval_model_full(m_ptq, tok, dev, args.eval_coding)
-        report["runs"]["naive_1p_ptq"] = r_ptq
-        print(f"  Naive 1P PTQ Held-Out PPL={r_ptq['held_out_ppl']} | coding={r_ptq.get('coding_10', {}).get('pass', '-')}", flush=True)
-        del m_ptq
+    if not args.skip_baselines:
+        print("\n--- [1] BF16 Original Baseline ---", flush=True)
+        m_bf16 = AutoModelForCausalLM.from_pretrained(args.model, local_files_only=True, dtype=torch.bfloat16)
+        r_bf16 = eval_model_full(m_bf16, tok, dev, args.eval_coding)
+        report["runs"]["bf16_original"] = r_bf16
+        print(f"  BF16 Held-Out PPL={r_bf16['held_out_ppl']} | coding={r_bf16.get('coding_10', {}).get('pass', '-')}", flush=True)
+        del m_bf16
         gc.collect()
         torch.cuda.empty_cache()
+
+        # 2. Naive 1-Plane PTQ Baseline (only when eval_coding to keep 0.8B fast since 0.8B already has 363M baseline)
+        if args.eval_coding:
+            print("\n--- [2] Naive 1-Plane PTQ Baseline (1.66 bpw, unrotated) ---", flush=True)
+            m_ptq = AutoModelForCausalLM.from_pretrained(args.model, local_files_only=True, dtype=torch.bfloat16)
+            quant_naive_1p_model(m_ptq, dev)
+            r_ptq = eval_model_full(m_ptq, tok, dev, args.eval_coding)
+            report["runs"]["naive_1p_ptq"] = r_ptq
+            print(f"  Naive 1P PTQ Held-Out PPL={r_ptq['held_out_ppl']} | coding={r_ptq.get('coding_10', {}).get('pass', '-')}", flush=True)
+            del m_ptq
+            gc.collect()
+            torch.cuda.empty_cache()
 
     # 3. Stream-BitDistill v2 (1-Plane and/or 2-Plane MLPs + 4-Plane Core)
     plane_list = [1, 2] if args.mlp_planes == "both" else [int(args.mlp_planes)]
     for mp in plane_list:
-        tag = f"sbd_v2_{mp}p_mlp"
-        print(f"\n--- [Stream-BitDistill v2] {tag} (Core=4P, MLP={mp}P H128+GPTQ+Domino) ---", flush=True)
+        tag = f"sbd_v2_{mp}p_ecsq{int(round(args.ecsq_step_mult*100))}" if args.ecsq_step_mult > 0 else f"sbd_v2_{mp}p_mlp"
+        print(f"\n--- [Stream-BitDistill v2] {tag} (Core=4P, MLP={mp}P H128+GPTQ+Domino, ecsq={args.ecsq_step_mult}) ---", flush=True)
         m = AutoModelForCausalLM.from_pretrained(args.model, local_files_only=True, dtype=torch.bfloat16)
-        build_info = run_1block_domino_stream(m, calib_ids, mlp_planes=mp, dev=dev, tail_steps=args.tail_steps)
+        build_info = run_1block_domino_stream(
+            m, calib_ids, mlp_planes=mp, dev=dev, tail_steps=args.tail_steps, ecsq_step_mult=args.ecsq_step_mult
+        )
         eval_info = eval_model_full(m, tok, dev, args.eval_coding)
         report["runs"][tag] = {"build": build_info, "eval": eval_info}
         print(
