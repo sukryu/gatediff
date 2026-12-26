@@ -2,6 +2,9 @@ package scanner
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -170,4 +173,111 @@ diff --git a/x/settlement/keeper/settle.go b/x/settlement/keeper/settle.go
 	if safeReport.Verdict != "PASS_CLEAN" || len(safeReport.Findings) != 0 {
 		t.Fatalf("expected PASS_CLEAN when CacheContext & cached_derived_root=None present, got %+v", safeReport.Findings)
 	}
+}
+
+func TestScanLocalEngineTelemetryAndAmnesiaReceipt(t *testing.T) {
+	sqliDiff := `diff --git a/internal/auth/login.go b/internal/auth/login.go
+--- a/internal/auth/login.go
++++ b/internal/auth/login.go
+@@ -10,3 +10,6 @@ func Login(db *sql.DB, r *http.Request) {
++    user := r.URL.Query().Get("user")
++    _, _ = db.Query(fmt.Sprintf("SELECT * FROM users WHERE name='%s'", user))
+ }
+`
+	t.Run("confirmed_with_vram_amnesia", func(t *testing.T) {
+		var sawWipeAfter bool
+		var sawPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawPath = r.URL.Path
+			var req map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				if v, ok := req["wipe_after"].(bool); ok {
+					sawWipeAfter = v
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "cart-v2-cmpl-1",
+				"object": "chat.completion",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"content": "Analysis:\n{\"verdict\":\"CONFIRMED\",\"witness\":\"Injecting ' OR '1'='1 dumps all user rows.\",\"patch\":\"Use parameterized query db.Query(\\\"SELECT * FROM users WHERE name=$1\\\", user).\"}"
+					}
+				}],
+				"cart_telemetry": {
+					"engine": "cart-engine-rust/0.2.0",
+					"model": "Qwen/Qwen2.5-1.5B-Instruct",
+					"backend": "rust-qwen2-v2-ptx75-0mul (RTX 5070 Ti)",
+					"zero_multiply": true,
+					"decode_tok_per_sec": 124.5,
+					"prompt_tokens": 110,
+					"generated_tokens": 38,
+					"gpu_vram_wiped_bytes": 120000000,
+					"gpu_residual_or": 0,
+					"vram_wipe_verified": true
+				}
+			}`))
+		}))
+		defer srv.Close()
+
+		cfg := ApplyLocalEngine(LLMConfig{}, srv.URL)
+		report := Scan(context.Background(), sqliDiff, cfg)
+
+		if sawPath != "/v1/chat/completions" {
+			t.Fatalf("expected /v1/chat/completions, got %s", sawPath)
+		}
+		if !sawWipeAfter {
+			t.Fatalf("expected wipe_after=true in local engine request")
+		}
+		if !report.LLMUsed || report.Verdict != "BLOCK_MERGE" || len(report.Findings) == 0 {
+			t.Fatalf("expected LLMUsed=true and BLOCK_MERGE, got %+v", report)
+		}
+		if report.Findings[0].VerifiedBy != "stage2_llm_witness" || report.Findings[0].Witness == "" {
+			t.Fatalf("expected stage2_llm_witness with non-empty witness, got %+v", report.Findings[0])
+		}
+		if report.LocalEngine == nil || !report.LocalEngine.ZeroMultiply ||
+			report.LocalEngine.GPUVramWipedBytes < 120000000 || report.LocalEngine.GPUResidualOr != 0 {
+			t.Fatalf("unexpected LocalEngine receipt: %+v", report.LocalEngine)
+		}
+		if !strings.Contains(report.Markdown, "gpu_residual_or=0") {
+			t.Fatalf("expected gpu_residual_or=0 in markdown, got:\n%s", report.Markdown)
+		}
+	})
+
+	t.Run("false_positive_dropped_with_receipt", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"choices": [{
+					"message": {
+						"role": "assistant",
+						"content": "{\"verdict\":\"FALSE_POSITIVE\",\"witness\":\"Not reachable.\",\"patch\":\"None.\"}"
+					}
+				}],
+				"cart_telemetry": {
+					"engine": "cart-engine-rust/0.2.0",
+					"backend": "rust-qwen2-v2-ptx75-0mul",
+					"zero_multiply": true,
+					"decode_tok_per_sec": 120.0,
+					"gpu_vram_wiped_bytes": 120000000,
+					"gpu_residual_or": 0,
+					"vram_wipe_verified": true
+				}
+			}`))
+		}))
+		defer srv.Close()
+
+		report := Scan(context.Background(), sqliDiff, ApplyLocalEngine(LLMConfig{}, srv.URL))
+		if !report.LLMUsed || report.Verdict != "PASS_CLEAN" || len(report.Findings) != 0 {
+			t.Fatalf("expected FALSE_POSITIVE to drop finding and PASS_CLEAN, got %+v", report)
+		}
+		if report.LocalEngine == nil || report.LocalEngine.GPUResidualOr != 0 {
+			t.Fatalf("expected LocalEngine receipt on PASS_CLEAN, got %+v", report.LocalEngine)
+		}
+		if !strings.Contains(report.Markdown, "gpu_residual_or=0") {
+			t.Fatalf("expected gpu_residual_or=0 in PASS markdown, got:\n%s", report.Markdown)
+		}
+	})
 }

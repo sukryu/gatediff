@@ -4,7 +4,7 @@
 
 **Code-Level Release & Upstream Patch-Parity Registry for Rust/Go L1s, Rollups & Bridges — paired with a Zero-Egress Local Differential Verification Gate.**
 
-> **Release Status (`v0.1.0` — Working Open-Source MVP)**: `v0.1.0` ships a complete, reproducible end-to-end MVP on the MIT **`BitNet b1.58 2B4T` Nano Tier (`2B` params, `4K` context)** to prove Pure-Rust zero-multiply CPU/CUDA PTX execution (`122.4 tok/s`), 12 GB local `BitDistill` (`3.01 GiB` VRAM, `45.8% → 87.5%` unseen holdout), and hardware-verified CPU+GPU cryptographic amnesia (`1.21 ms`). Because `2B / 4K` is an intentionally small MVP base (not a frontier 35B+ model), scaling 100% zero-multiply ternary to `35B–671B` MoEs is being built next under **`Stream-BitDistill`** — see our first empirical `Qwen4-35B-A3B` (`1.59 GiB` peak bake VRAM) study in [`docs/STREAM_BITDISTILL_QWEN4_RESULTS.md`](docs/STREAM_BITDISTILL_QWEN4_RESULTS.md).
+> **Release Status (`v0.2.0` — Zero-Multiply `TBASE02` Local Server + Offline `GateDiff` + GPU VRAM Amnesia)**: `v0.2.0` upgrades our standalone Pure-Rust zero-multiply engine (`cart-engine`, 0 PyTorch / 0 C++ / 0 CUDA SDK) with **`serve-v2`** — an OpenAI-compatible HTTP/1.1 daemon (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/cart/mount`, `POST /v1/cart/evict`) running full 28-layer `Qwen2.5-1.5B-Instruct` (`4-Plane Core + 2-Plane 3:1 + Online H_128`, `863.9 MB / 3.69 bpw`) at **`117.1 tok/s`** on RTX 5070 Ti with per-request hardware-verified GDDR7 VRAM wipe (**`118,205,516 B` wiped, `gpu_residual_or=0`**) — and wires **`gatediff --local-engine`** for 100% offline Stage-2 witness verification (**`110.0 tok/s`**, `0 B` cloud egress). For `35B`-class scaling, our **`Stream-BitDistill`** 100% zero-multiply `Qwen4-35B-A3B` (`34.491B` params) achieves **`29/34 (85.3%)`** on the 34-task D1–D5 Arena (`15.72 GB / 3.65 bpw`, `1.48 GiB` bake VRAM, `157.1 tok/s`) — see [`docs/CART_ENGINE_V2_AND_QWEN4_34TASK_RESULTS.md`](docs/CART_ENGINE_V2_AND_QWEN4_34TASK_RESULTS.md) and [`docs/CART_ENGINE_V2_E2E_AND_ECSQ_RESULTS.md`](docs/CART_ENGINE_V2_E2E_AND_ECSQ_RESULTS.md).
 
 - **Live 26-Protocol Registry**: https://gatediff.laplace-labs.com
 - **Q4 2026 Research Teardown (`go.mod replace` & Downstream Fork Blindspot)**: https://gatediff.laplace-labs.com/report
@@ -33,6 +33,35 @@ Governance dashboards (like L2BEAT) track on-chain multisigs and upgrade timeloc
 
 ### Core Backend & Security Merge-Blockers (`Go`, `Rust`, `TS/JS`, `Python`)
 `SEC-SQLI`, `SEC-CMD`, `SEC-SECRET`, `SEC-AUTH-TIMING`, `SEC-PATH-SSRF`, `SEC-XSS-EVAL`, `SEC-TLS-INSECURE`, `BUG-ERR-SWALLOW`, `BUG-RESOURCE-LEAK`, `BUG-MUTEX-LOCK`, `BUG-RUST-UNWRAP`, `BUG-FAILOPEN-AUTH` (explicitly immune to classic regex FPs like `description` or `container.key`).
+
+---
+
+## `v0.2.0` 3-Command 100% Offline Local AI Quickstart (`0 B` Cloud Egress)
+
+Run a standalone Pure-Rust zero-multiply OpenAI-compatible local LLM server (`cart-engine serve-v2`) and pair it with `gatediff --local-engine` — with hardware-verified GPU VRAM wipe (`gpu_residual_or=0`) after every sensitive diff:
+
+```bash
+# 1) Download prebuilt v0.2.0 Linux x86_64 binaries (0 CUDA SDK / 0 Python runtime needed)
+curl -fsSL https://github.com/Laplace-Labs-inc/gatediff/releases/download/v0.2.0/cart-engine-linux-x86_64 -o cart-engine && chmod +x cart-engine
+curl -fsSL https://github.com/Laplace-Labs-inc/gatediff/releases/download/v0.2.0/gatediff-linux-x86_64 -o gatediff && chmod +x gatediff
+
+# 2) Bake Qwen/Qwen2.5-1.5B-Instruct into a 863.9 MB zero-multiply .tbase2 locally (~92s, 2.49 GiB peak VRAM) and launch serve-v2
+python scripts/bake_qwen2_tbase2.py --model Qwen/Qwen2.5-1.5B-Instruct --out ./qwen25-1.5b-sbdv2.tbase2
+./cart-engine serve-v2 --model ./qwen25-1.5b-sbdv2.tbase2 --listen 127.0.0.1:8097 --max-seq 2048
+
+# 3) Run 100% offline Stage-1 + Stage-2 PR verification (0 B external egress, hardware-verified GPU VRAM wipe)
+git diff origin/main...HEAD | ./gatediff --local-engine http://127.0.0.1:8097 --format markdown
+```
+
+### Live `v0.2.0` Empirical Benchmarks (RTX 5070 Ti 12 GB + Ultra 9 275HX)
+- **Standalone Pure-Rust `TBASE02` `serve-v2` (`Qwen/Qwen2.5-1.5B-Instruct`, `863.9 MB`, `3.6886 bpw`)**:
+  - OpenAI `POST /v1/chat/completions` (`wipe_after: true`): **`117.1 tok/s`** (`prefill 208.94 ms`, `decode 341.63 ms`, `41 tok`), **`118,205,516 B`** KV-cache + scratch GDDR7 VRAM wiped & verified via L1-bypassing `ld.global.cg.u32` (`gpu_residual_or=0`).
+  - Zero-restart Ed25519 `.cart` mount (`POST /v1/cart/mount`, `mlock_protected=true`): **`16.76 ms`**; full CPU+GPU eviction (`POST /v1/cart/evict`): **`1.315 ms`** (`residual_trit_sum=0`, `residual_byte_or=0`, `gpu_residual_or=0`, `base_sha256_intact=true`).
+  - Offline `gatediff --local-engine` E2E on SQLi diff: **`verdict=BLOCK_MERGE`**, **`llm_used=true`**, **`stage2_llm_witness`**, **`110.0 tok/s`**, **`118,205,516 B` GPU VRAM wiped (`gpu_residual_or=0`)**, **`2,415 ms`** total wall time.
+  - Standalone Python coding parity (`prompt-v2`): BF16 `top1_match=true`, **`126.8 tok/s`**, **`5/5`** hidden unit tests PASS — full details in [`docs/CART_ENGINE_V2_E2E_AND_ECSQ_RESULTS.md`](docs/CART_ENGINE_V2_E2E_AND_ECSQ_RESULTS.md).
+- **`Qwen4-35B-A3B` (`34.491B` Params) 100% Zero-Multiply 34-Task Arena** ([`docs/CART_ENGINE_V2_AND_QWEN4_34TASK_RESULTS.md`](docs/CART_ENGINE_V2_AND_QWEN4_34TASK_RESULTS.md)):
+  - `Run D` (`4P Core + 100% 2P g=32`, `15.72 GB / 3.65 bpw`, `1.48 GiB` bake VRAM): **`29/34 (85.3% = 90.6% retention)`**, **100% lossless `26/26`** across D1 Extract (`8/8`), D2 Context (`6/6`), D4 Korean (`6/6`), D5 Math/Logic (`6/6`), and **`6/8 (75.0%, 157.1 tok/s)`** on D3 Python coding (matching Teacher `NVFP4` `6/8 @ 138.7 tok/s`).
+  - `Run E` (`4P Core + 50% Hot 2P / 50% Cold 1P`, `11.64 GiB / 2.90 bpw`): **`4/8 (50.0%, 159.3 tok/s)`** on D3 coding (2× prior `STQ-1.58bpw` `2/8`).
 
 ---
 

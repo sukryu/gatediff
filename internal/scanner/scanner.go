@@ -37,10 +37,11 @@ type ScanReport struct {
 	SuppressedNitsCount  int       `json:"suppressed_nits_count"`
 	FilesScanned         int       `json:"files_scanned"`
 	AddedLinesScanned    int       `json:"added_lines_scanned"`
-	Verdict              string    `json:"verdict"` // BLOCK_MERGE | PASS_CLEAN
-	LLMUsed              bool      `json:"llm_used"`
-	LatencyMs            int64     `json:"latency_ms"`
-	Markdown             string    `json:"markdown"`
+	Verdict              string              `json:"verdict"` // BLOCK_MERGE | PASS_CLEAN
+	LLMUsed              bool                `json:"llm_used"`
+	LocalEngine          *LocalEngineReceipt `json:"local_engine,omitempty"`
+	LatencyMs            int64               `json:"latency_ms"`
+	Markdown             string              `json:"markdown"`
 }
 
 var (
@@ -131,8 +132,10 @@ func Scan(ctx context.Context, rawDiff string, llmCfg LLMConfig) ScanReport {
 	triaged, droppedFP := ApplyTriageGate(candidates)
 
 	llmUsed := false
+	var localReceipt *LocalEngineReceipt
 	if llmCfg.Enabled() && len(triaged) > 0 {
-		verified, llmDropped, ok := VerifyWithLLM(ctx, llmCfg, triaged, rawDiff)
+		verified, llmDropped, ok, receipt := VerifyWithLLMTelemetry(ctx, llmCfg, triaged, rawDiff)
+		localReceipt = receipt
 		if ok {
 			llmUsed = true
 			droppedFP += llmDropped
@@ -160,6 +163,7 @@ func Scan(ctx context.Context, rawDiff string, llmCfg LLMConfig) ScanReport {
 		AddedLinesScanned:    parsed.TotalAddedLines,
 		Verdict:              verdict,
 		LLMUsed:              llmUsed,
+		LocalEngine:          localReceipt,
 		LatencyMs:            time.Since(start).Milliseconds(),
 	}
 	report.Markdown = FormatPRMarkdown(report)
@@ -425,12 +429,19 @@ func FormatPRMarkdown(r ScanReport) string {
 		b.WriteString("### GateDiff: PASS — 0 Merge-Blocker Bugs Found\n\n")
 		fmt.Fprintf(&b, "- Scanned `%d` file(s) (`+%d` lines) in `%dms`.\n", r.FilesScanned, r.AddedLinesScanned, r.LatencyMs)
 		fmt.Fprintf(&b, "- **0 style nits posted** (~%d trivial formatting/naming comments suppressed).\n", r.SuppressedNitsCount)
+		if r.LocalEngine != nil {
+			b.WriteString(formatLocalEngineLine(r.LocalEngine))
+		}
 		return b.String()
 	}
 
 	fmt.Fprintf(&b, "### GateDiff: %d Verified Merge-Blocker(s) Found (0 Style Nits)\n\n", len(r.Findings))
 	fmt.Fprintf(&b, "> Scanned `%d` file(s) (`+%d` lines) in `%dms` · Hard cap: max `%d` blockers/PR · ~%d minor nits suppressed.\n\n",
 		r.FilesScanned, r.AddedLinesScanned, r.LatencyMs, MaxBlockersPerPR, r.SuppressedNitsCount)
+	if r.LocalEngine != nil {
+		b.WriteString(formatLocalEngineLine(r.LocalEngine))
+		b.WriteString("\n")
+	}
 
 	for i, f := range r.Findings {
 		fmt.Fprintf(&b, "#### %d. `[%s]` %s — `%s:%d`\n", i+1, f.Severity, f.Title, f.File, f.Line)
@@ -445,4 +456,17 @@ func FormatPRMarkdown(r ScanReport) string {
 	}
 	b.WriteString("---\n*Verified by **GateDiff** — Merge-blocker security & logic bugs only. Zero style nits.*")
 	return b.String()
+}
+
+func formatLocalEngineLine(le *LocalEngineReceipt) string {
+	zeroMulTag := ""
+	if le.ZeroMultiply {
+		zeroMulTag = " [0-Mul]"
+	}
+	backend := le.Backend
+	if backend == "" {
+		backend = le.Engine
+	}
+	return fmt.Sprintf("- **Local Engine%s**: `%s` (`%.1f tok/s`, 0 B external egress · GPU VRAM wiped: `%d B`, `gpu_residual_or=%d`)\n",
+		zeroMulTag, backend, le.DecodeTokPerSec, le.GPUVramWipedBytes, le.GPUResidualOr)
 }

@@ -232,7 +232,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cart-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cart-core",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "cart-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "cart-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cart-core",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "cart-pingora-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",

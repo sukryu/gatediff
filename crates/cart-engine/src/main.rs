@@ -8,15 +8,15 @@ use anyhow::{Context, Result};
 use cart_engine::bitnet::{BitNetEngine, DevicePreference};
 use cart_engine::kernels::probe_cuda_driver;
 use cart_engine::multiplane::{verify_real_layer_fixture, CudaMultiPlaneEngine};
-use cart_engine::qwen2_v2::{load_tbase2, run_qwen2_v2_prompt};
+use cart_engine::qwen2_v2::{load_tbase2, run_qwen2_v2_prompt, Qwen2V2Session};
 use cart_engine::tbase::{default_nano_tbase_path, load_tbase};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
     name = "cart-engine",
-    version = "0.1.0",
-    about = "From-scratch 100% Pure-Rust 1.58-bit zero-multiply LLM engine & zero-restart .cart hot-swap daemon"
+    version = "0.2.0",
+    about = "From-scratch 100% Pure-Rust zero-multiply LLM engine (TBASE01/TBASE02) & zero-restart .cart hot-swap daemon"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -69,12 +69,23 @@ enum Commands {
         #[arg(long)]
         check_logits: Option<PathBuf>,
     },
+    /// Run persistent zero-multiply Qwen2V2 OpenAI-compatible HTTP/1.1 daemon (.tbase2) with hardware GPU VRAM amnesia & .cart hot-swap
+    ServeV2 {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8097")]
+        listen: String,
+        #[arg(long, default_value_t = 2048)]
+        max_seq: usize,
+        #[arg(long, env = "CART_DEVICE", default_value = "auto")]
+        device: String,
+    },
 }
 
 fn write_http_json(stream: &mut TcpStream, status: &str, body: &serde_json::Value) -> Result<()> {
     let payload = serde_json::to_vec(body)?;
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Engine: cart-engine-rust/0.1.0\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Engine: cart-engine-rust/0.2.0\r\n\r\n",
         payload.len()
     );
     stream.write_all(resp.as_bytes())?;
@@ -126,7 +137,7 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<BitNetEngine>>) -> Res
                 "200 OK",
                 &serde_json::json!({
                     "ok": true,
-                    "engine": "cart-engine-rust/0.1.0",
+                    "engine": "cart-engine-rust/0.2.0",
                     "backend": eng.active_backend_name(),
                     "cuda_active": eng.is_cuda_active(),
                     "cuda_probe": probe_cuda_driver(),
@@ -228,6 +239,204 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<BitNetEngine>>) -> Res
                         }
                     }),
                 ),
+                Err(e) => write_http_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        _ => write_http_json(
+            &mut stream,
+            "404 Not Found",
+            &serde_json::json!({"error":"not_found"}),
+        ),
+    }
+}
+
+fn handle_client_v2(mut stream: TcpStream, session: Arc<Mutex<Qwen2V2Session>>) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return write_http_json(
+            &mut stream,
+            "400 Bad Request",
+            &serde_json::json!({"error":"bad request"}),
+        );
+    }
+    let method = parts[0];
+    let path = parts[1];
+
+    let mut content_len = 0usize;
+    loop {
+        let mut hline = String::new();
+        let n = reader.read_line(&mut hline)?;
+        if n == 0 || hline == "\r\n" || hline == "\n" {
+            break;
+        }
+        if let Some((k, v)) = hline.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; content_len.min(32 * 1024 * 1024)];
+    if !body.is_empty() {
+        reader.read_exact(&mut body)?;
+    }
+
+    match (method, path) {
+        ("GET", "/health") => {
+            let sess = session.lock().unwrap();
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "engine": "cart-engine-rust/0.2.0",
+                    "mode": "serve-v2-tbase02",
+                    "zero_multiply": true,
+                    "backend": sess.active_backend_name(),
+                    "cuda_active": sess.is_cuda_active(),
+                    "cuda_probe": probe_cuda_driver(),
+                    "model_id": sess.model.manifest.model_id,
+                    "effective_bpw": sess.model.manifest.effective_bpw,
+                    "max_seq": sess.max_seq,
+                    "base_sha256": sess.model.sha256,
+                    "mounted_cartridge_id": sess.mounted.as_ref().map(|m| &m.cartridge_id),
+                    "mounted_version": sess.mounted.as_ref().map(|m| &m.version),
+                    "total_requests": sess.total_requests,
+                    "last_gpu_vram_wiped_bytes": sess.last_gpu_vram_wiped_bytes,
+                    "last_gpu_residual_or": sess.last_gpu_residual_or,
+                }),
+            )
+        }
+        ("GET", "/v1/models") => {
+            let sess = session.lock().unwrap();
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "object": "list",
+                    "data": [{
+                        "id": sess.model.manifest.model_id,
+                        "object": "model",
+                        "owned_by": "laplace-cart-engine-v2",
+                        "zero_multiply": true,
+                        "effective_bpw": sess.model.manifest.effective_bpw,
+                    }]
+                }),
+            )
+        }
+        ("POST", "/v1/cart/mount") => {
+            let mut sess = session.lock().unwrap();
+            let raw_cart = if body.starts_with(b"CART01\0\0") {
+                body
+            } else {
+                let req: serde_json::Value = serde_json::from_slice(&body)?;
+                let cart_path = req["cart_path"]
+                    .as_str()
+                    .context("provide raw CART01 body or {\"cart_path\":\"...\"}")?;
+                fs::read(cart_path)?
+            };
+            match sess.mount_cartridge(&raw_cart) {
+                Ok((id, ver, sha, ms, dsl_bytes, mlock_protected)) => write_http_json(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "cartridge_id": id,
+                        "version": ver,
+                        "cart_sha256": sha,
+                        "hot_swap_ms": (ms * 100.0).round() / 100.0,
+                        "dsl_bytes": dsl_bytes,
+                        "mlock_protected": mlock_protected,
+                        "zero_restart": true,
+                    }),
+                ),
+                Err(e) => write_http_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/v1/cart/evict") => {
+            let mut sess = session.lock().unwrap();
+            let receipt = sess.evict_cartridge();
+            write_http_json(&mut stream, "200 OK", &serde_json::to_value(receipt)?)
+        }
+        ("POST", "/v1/chat/completions") => {
+            let req: serde_json::Value = serde_json::from_slice(&body)?;
+            let max_tokens = req["max_tokens"].as_u64().unwrap_or(256) as usize;
+            let wipe_after = req["wipe_after"].as_bool().unwrap_or(true);
+            let use_cartridge_context = req["use_cartridge_context"].as_bool().unwrap_or(false);
+
+            let mut messages: Vec<(String, String)> = Vec::new();
+            if let Some(msgs) = req["messages"].as_array() {
+                for m in msgs {
+                    let role = m["role"].as_str().unwrap_or("user").to_string();
+                    let content = m["content"].as_str().unwrap_or("").to_string();
+                    messages.push((role, content));
+                }
+            } else if let Some(p) = req["prompt"].as_str() {
+                messages.push(("user".to_string(), p.to_string()));
+            }
+            if messages.is_empty() {
+                return write_http_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &serde_json::json!({"error": "missing messages or prompt"}),
+                );
+            }
+
+            let mut sess = session.lock().unwrap();
+            let model_id = sess.model.manifest.model_id.clone();
+            match sess.chat_completions(&messages, max_tokens, wipe_after, use_cartridge_context) {
+                Ok(res) => {
+                    let req_id = sess.total_requests;
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "id": format!("cart-v2-cmpl-{req_id}"),
+                            "object": "chat.completion",
+                            "model": model_id,
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": res.receipt.text,
+                                },
+                                "finish_reason": "stop",
+                            }],
+                            "usage": {
+                                "prompt_tokens": res.receipt.prompt_tokens,
+                                "completion_tokens": res.receipt.generated_tokens,
+                                "total_tokens": res.receipt.prompt_tokens + res.receipt.generated_tokens,
+                            },
+                            "cart_telemetry": {
+                                "engine": "cart-engine-rust/0.2.0",
+                                "model": model_id,
+                                "backend": res.receipt.backend,
+                                "zero_multiply": true,
+                                "prefill_ms": res.receipt.prefill_ms,
+                                "decode_ms": res.receipt.decode_ms,
+                                "decode_tok_per_sec": res.receipt.decode_tok_per_sec,
+                                "prompt_tokens": res.receipt.prompt_tokens,
+                                "generated_tokens": res.receipt.generated_tokens,
+                                "gpu_vram_wiped_bytes": res.gpu_vram_wiped_bytes,
+                                "gpu_residual_or": res.gpu_residual_or,
+                                "vram_wipe_verified": res.vram_wipe_verified,
+                                "mounted_cartridge_id": res.mounted_cartridge_id,
+                            },
+                        }),
+                    )
+                }
                 Err(e) => write_http_json(
                     &mut stream,
                     "500 Internal Server Error",
@@ -353,6 +562,36 @@ fn main() -> Result<()> {
                 "parity": parity,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Commands::ServeV2 {
+            model,
+            listen,
+            max_seq,
+            device,
+        } => {
+            eprintln!(
+                "[cart-engine v0.2.0] loading TBASE02 from {} ...",
+                model.display()
+            );
+            let loaded = load_tbase2(&model)?;
+            let pref = DevicePreference::from_str_opt(&device);
+            let sess = Qwen2V2Session::new(loaded, max_seq, pref)?;
+            eprintln!(
+                "[cart-engine v0.2.0] ready: {} ({:.3} bpw, max_seq={}, backend={}) on http://{}",
+                sess.model.manifest.model_id,
+                sess.model.manifest.effective_bpw,
+                sess.max_seq,
+                sess.active_backend_name(),
+                listen
+            );
+            let session = Arc::new(Mutex::new(sess));
+            let listener =
+                TcpListener::bind(&listen).with_context(|| format!("failed to bind {listen}"))?;
+            for s in listener.incoming().flatten() {
+                let sess_ref = Arc::clone(&session);
+                let _ = handle_client_v2(s, sess_ref);
+            }
             Ok(())
         }
     }

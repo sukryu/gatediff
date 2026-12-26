@@ -7,14 +7,22 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{compiler_fence, Ordering};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use cart_core::format::{sha256_hex, unpack_trits_160bpw};
+use cart_core::amnesia::{AmnesiaReceipt, CryptographicAmnesiaGuard, MlockedArena};
+use cart_core::format::{
+    decode_tpatch_158b, sha256_hex, unpack_trits_160bpw, verify_and_unpack_cartridge,
+    DecodedTernaryPatch, UnpackedCartridge, TPATCH_MAGIC,
+};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
+
+use crate::bitnet::DevicePreference;
 
 use crate::kernels::{quantize_act_i8, rms_norm};
 use crate::multiplane::{
@@ -418,6 +426,24 @@ impl<'a> Qwen2V2CpuEngine<'a> {
             })
             .collect()
     }
+
+    /// Volatilely zeroizes CPU KV cache buffers and verifies zero residual bytes.
+    pub fn wipe_session_cpu(&mut self) -> (usize, u8) {
+        let mut total_bytes = 0usize;
+        let mut residual_or = 0u8;
+        for buf in self.kv_k.iter_mut().chain(self.kv_v.iter_mut()) {
+            let n_bytes = std::mem::size_of_val(buf.as_slice());
+            total_bytes += n_bytes;
+            buf.zeroize();
+            compiler_fence(Ordering::SeqCst);
+            let raw_ptr = buf.as_ptr() as *const u8;
+            for i in 0..n_bytes {
+                // SAFETY: `raw_ptr` points to `n_bytes` valid bytes inside `buf`.
+                residual_or |= unsafe { std::ptr::read_volatile(raw_ptr.add(i)) };
+            }
+        }
+        (total_bytes, residual_or)
+    }
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -460,6 +486,7 @@ mod gpu_qwen2 {
         cu_mem_free_v2: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
         cu_memcpy_htod_v2: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
         cu_memcpy_dtoh_v2: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
+        cu_memset_d8_v2: unsafe extern "C" fn(CuDevicePtr, u8, usize) -> CuResult,
         cu_launch_kernel: unsafe extern "C" fn(
             CuFunction,
             c_uint,
@@ -654,6 +681,7 @@ mod gpu_qwen2 {
         fn_gemv_2p: CuFunction,
         fn_gemv_4p: CuFunction,
         fn_silu_mul: CuFunction,
+        fn_verify_zero: CuFunction,
 
         vocab_size: u32,
         d: u32,
@@ -690,9 +718,15 @@ mod gpu_qwen2 {
         d_mas: CuDevicePtr,
         d_down_out: CuDevicePtr,
         d_logits: CuDevicePtr,
+        d_zero_flag: CuDevicePtr,
+        ephemeral_regions: Vec<(CuDevicePtr, usize)>,
 
         all_allocs: Vec<CuDevicePtr>,
     }
+
+    // SAFETY: Every CUDA call binds `self.ctx` via `cuCtxSetCurrent`, and `Qwen2V2GpuEngine`
+    // is owned behind a `Mutex` when shared across connections.
+    unsafe impl Send for Qwen2V2GpuEngine {}
 
     impl Qwen2V2GpuEngine {
         pub fn try_new(model: &LoadedQwen2V2Model, max_seq: usize) -> Result<Option<Self>> {
@@ -718,6 +752,7 @@ mod gpu_qwen2 {
                     cu_mem_free_v2: sym(lib, "cuMemFree_v2")?,
                     cu_memcpy_htod_v2: sym(lib, "cuMemcpyHtoD_v2")?,
                     cu_memcpy_dtoh_v2: sym(lib, "cuMemcpyDtoH_v2")?,
+                    cu_memset_d8_v2: sym(lib, "cuMemsetD8_v2")?,
                     cu_launch_kernel: sym(lib, "cuLaunchKernel")?,
                 }
             };
@@ -819,6 +854,32 @@ mod gpu_qwen2 {
             let d_mas = alloc_dev(&api, &mut all_allocs, (ff / 128) * 4)?;
             let d_down_out = alloc_dev(&api, &mut all_allocs, d * 4)?;
             let d_logits = alloc_dev(&api, &mut all_allocs, m.vocab_size * 4)?;
+            let d_zero_flag = alloc_dev(&api, &mut all_allocs, 4)?;
+
+            let mut ephemeral_regions = Vec::with_capacity(layers.len() * 2 + 17);
+            for l in &layers {
+                ephemeral_regions.push((l.d_kv_k, kv_bytes));
+                ephemeral_regions.push((l.d_kv_v, kv_bytes));
+            }
+            ephemeral_regions.extend_from_slice(&[
+                (d_h, d * 4),
+                (d_xnorm, d * 4),
+                (d_xq, d),
+                (d_act_scale, 4),
+                (d_xas, (d / 128) * 4),
+                (d_q, m.num_attention_heads * m.head_dim * 4),
+                (d_k, m.num_key_value_heads * m.head_dim * 4),
+                (d_v, m.num_key_value_heads * m.head_dim * 4),
+                (d_attn_out, m.num_attention_heads * m.head_dim * 4),
+                (d_o_out, d * 4),
+                (d_gate, ff * 4),
+                (d_up, ff * 4),
+                (d_mid, ff * 4),
+                (d_mq, ff),
+                (d_mas, (ff / 128) * 4),
+                (d_down_out, d * 4),
+                (d_logits, m.vocab_size * 4),
+            ]);
 
             Ok(Some(Self {
                 fn_embed: get_fn(&api, mod_base, "embed_q8_kernel")?,
@@ -833,6 +894,7 @@ mod gpu_qwen2 {
                 fn_gemv_2p: get_fn(&api, mod_mp, "gemv_2plane_3to1_g128_0mul")?,
                 fn_gemv_4p: get_fn(&api, mod_mp, "gemv_4plane_core_0mul")?,
                 fn_silu_mul: get_fn(&api, mod_mp, "silu_mul_f32_kernel")?,
+                fn_verify_zero: get_fn(&api, mod_base, "verify_zero_slab_kernel")?,
                 api,
                 ctx,
                 mod_base,
@@ -870,8 +932,83 @@ mod gpu_qwen2 {
                 d_mas,
                 d_down_out,
                 d_logits,
+                d_zero_flag,
+                ephemeral_regions,
                 all_allocs,
             }))
+        }
+
+        /// Hardware-verified GPU Cryptographic Amnesia across ALL KV-cache layers and ephemeral
+        /// scratch buffers: `cuMemsetD8_v2(0x00)` + L1-bypassing `ld.global.cg.u32`
+        /// `verify_zero_slab_kernel` proving `gpu_residual_or == 0`.
+        pub fn wipe_session_vram(&self) -> Result<(usize, u32)> {
+            check(
+                unsafe { (self.api.cu_ctx_set_current)(self.ctx) },
+                "set_current(wipe)",
+            )?;
+            check(
+                unsafe { (self.api.cu_memset_d8_v2)(self.d_zero_flag, 0, 4) },
+                "zero d_zero_flag",
+            )?;
+
+            let mut total_wiped = 0usize;
+            for &(ptr, bytes) in &self.ephemeral_regions {
+                if bytes == 0 {
+                    continue;
+                }
+                check(
+                    unsafe { (self.api.cu_memset_d8_v2)(ptr, 0, bytes) },
+                    "cuMemsetD8_v2(ephemeral)",
+                )?;
+                let n_u32 = (bytes / 4) as u32;
+                if n_u32 > 0 {
+                    let mut p_ptr = ptr;
+                    let mut p_n = n_u32;
+                    let mut p_out = self.d_zero_flag;
+                    let mut params: [*mut c_void; 3] = [
+                        &mut p_ptr as *mut _ as *mut c_void,
+                        &mut p_n as *mut _ as *mut c_void,
+                        &mut p_out as *mut _ as *mut c_void,
+                    ];
+                    let grid = n_u32.div_ceil(256).clamp(1, 1024);
+                    check(
+                        unsafe {
+                            (self.api.cu_launch_kernel)(
+                                self.fn_verify_zero,
+                                grid,
+                                1,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                std::ptr::null_mut(),
+                                params.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                            )
+                        },
+                        "verify_zero_slab_kernel",
+                    )?;
+                }
+                total_wiped += bytes;
+            }
+
+            check(
+                unsafe { (self.api.cu_ctx_synchronize)() },
+                "cuCtxSynchronize(wipe)",
+            )?;
+            let mut residual_or: u32 = 0;
+            check(
+                unsafe {
+                    (self.api.cu_memcpy_dtoh_v2)(
+                        &mut residual_or as *mut u32 as *mut c_void,
+                        self.d_zero_flag,
+                        4,
+                    )
+                },
+                "dtoh gpu_residual_or",
+            )?;
+            Ok((total_wiped, residual_or))
         }
 
         fn launch_4p(
@@ -1423,9 +1560,15 @@ mod gpu_qwen2 {
         pub device_name: String,
     }
 
+    unsafe impl Send for Qwen2V2GpuEngine {}
+
     impl Qwen2V2GpuEngine {
         pub fn try_new(_model: &LoadedQwen2V2Model, _max_seq: usize) -> Result<Option<Self>> {
             Ok(None)
+        }
+
+        pub fn wipe_session_vram(&self) -> Result<(usize, u32)> {
+            Ok((0, 0))
         }
 
         pub fn forward_token(
@@ -1562,6 +1705,307 @@ pub fn run_qwen2_v2_prompt(
     ))
 }
 
+pub struct MountedCartridgeV2 {
+    pub cartridge_id: String,
+    pub version: String,
+    pub cart_sha256: String,
+    pub mount_ms: f64,
+    pub dsl_bytes: usize,
+    pub mlock_protected: bool,
+    pub unpacked: UnpackedCartridge,
+    pub dsl_arena: MlockedArena,
+    pub routing_arena: MlockedArena,
+    pub tpatch_v1: Option<DecodedTernaryPatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Qwen2V2ChatResult {
+    pub receipt: Qwen2V2Receipt,
+    pub gpu_vram_wiped_bytes: usize,
+    pub gpu_residual_or: u32,
+    pub vram_wipe_verified: bool,
+    pub mounted_cartridge_id: Option<String>,
+}
+
+/// Persistent `Qwen2V2` inference session holding GPU weights warm across OpenAI requests,
+/// supporting zero-restart `.cart` hot-swap and per-request hardware-verified GPU VRAM amnesia.
+pub struct Qwen2V2Session {
+    pub model: LoadedQwen2V2Model,
+    gpu: Option<Qwen2V2GpuEngine>,
+    pub max_seq: usize,
+    pub mounted: Option<MountedCartridgeV2>,
+    pub total_requests: u64,
+    pub last_gpu_vram_wiped_bytes: usize,
+    pub last_gpu_residual_or: Option<u32>,
+}
+
+impl Qwen2V2Session {
+    pub fn new(model: LoadedQwen2V2Model, max_seq: usize, pref: DevicePreference) -> Result<Self> {
+        let gpu = match pref {
+            DevicePreference::Cpu => None,
+            DevicePreference::Cuda => Some(
+                Qwen2V2GpuEngine::try_new(&model, max_seq)?
+                    .context("CUDA driver unavailable for --device cuda")?,
+            ),
+            DevicePreference::Auto => Qwen2V2GpuEngine::try_new(&model, max_seq)?,
+        };
+        Ok(Self {
+            model,
+            gpu,
+            max_seq,
+            mounted: None,
+            total_requests: 0,
+            last_gpu_vram_wiped_bytes: 0,
+            last_gpu_residual_or: None,
+        })
+    }
+
+    pub fn is_cuda_active(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    pub fn active_backend_name(&self) -> String {
+        match &self.gpu {
+            Some(g) => format!("rust-qwen2-v2-ptx75-0mul ({})", g.device_name),
+            None => format!(
+                "rust-qwen2-v2-cpu ({})",
+                crate::kernels::active_zero_mul_backend()
+            ),
+        }
+    }
+
+    pub fn mount_cartridge(
+        &mut self,
+        raw_cart: &[u8],
+    ) -> Result<(String, String, String, f64, usize, bool)> {
+        if self.mounted.is_some() {
+            let _ = self.evict_cartridge();
+        }
+        let t0 = Instant::now();
+        let unpacked = verify_and_unpack_cartridge(raw_cart, None, None)?;
+        let cartridge_id = unpacked.manifest.cartridge_id.clone();
+        let version = unpacked.manifest.version.clone();
+        let cart_sha256 = unpacked.cart_sha256.clone();
+        let dsl_bytes = unpacked.invariants_dsl_yaml_bytes.len();
+        let dsl_arena = MlockedArena::from_slice(&unpacked.invariants_dsl_yaml_bytes);
+        let routing_arena = MlockedArena::from_slice(&unpacked.routing_prof_bytes);
+        let mlock_protected = dsl_arena.is_mlocked() || routing_arena.is_mlocked();
+        let tpatch_v1 = if unpacked.skill_158b_tpatch_bytes.starts_with(TPATCH_MAGIC) {
+            decode_tpatch_158b(&unpacked.skill_158b_tpatch_bytes).ok()
+        } else {
+            None
+        };
+        let mount_ms = (t0.elapsed().as_micros() as f64) / 1000.0;
+        self.mounted = Some(MountedCartridgeV2 {
+            cartridge_id: cartridge_id.clone(),
+            version: version.clone(),
+            cart_sha256: cart_sha256.clone(),
+            mount_ms,
+            dsl_bytes,
+            mlock_protected,
+            unpacked,
+            dsl_arena,
+            routing_arena,
+            tpatch_v1,
+        });
+        Ok((
+            cartridge_id,
+            version,
+            cart_sha256,
+            mount_ms,
+            dsl_bytes,
+            mlock_protected,
+        ))
+    }
+
+    pub fn evict_cartridge(&mut self) -> AmnesiaReceipt {
+        let base_anchor = self.model.sha256.clone();
+        let (gpu_wiped, gpu_res_or) = if let Some(g) = &self.gpu {
+            g.wipe_session_vram().unwrap_or((0, 0xFFFF_FFFF))
+        } else {
+            (0, 0)
+        };
+        self.last_gpu_vram_wiped_bytes = gpu_wiped;
+        self.last_gpu_residual_or = Some(gpu_res_or);
+
+        if let Some(mut m) = self.mounted.take() {
+            let (dsl_wiped, dsl_or) = m.dsl_arena.wipe_and_verify();
+            let (rt_wiped, rt_or) = m.routing_arena.wipe_and_verify();
+            let mut patch = m.tpatch_v1.take().unwrap_or(DecodedTernaryPatch {
+                metadata: serde_json::json!({}),
+                num_layers: 0,
+                payload_bytes: 0,
+                total_trits: 0,
+                nonzero_trits: 0,
+                sparsity_zero_pct: 0.0,
+                layers: Vec::new(),
+            });
+            let mut rec = CryptographicAmnesiaGuard::wipe(
+                &mut m.unpacked,
+                &mut patch,
+                base_anchor.as_bytes(),
+            );
+            rec.zeroed_bytes += dsl_wiped + rt_wiped;
+            rec.residual_byte_or |= dsl_or | rt_or;
+            rec.gpu_vram_wiped_bytes = gpu_wiped;
+            rec.gpu_residual_or = gpu_res_or;
+            rec
+        } else {
+            let prefix = sha256_hex(base_anchor.as_bytes())
+                .chars()
+                .take(16)
+                .collect();
+            AmnesiaReceipt {
+                wipe_us: 0,
+                wipe_ms: 0.0,
+                zeroed_trits: 0,
+                zeroed_bytes: 0,
+                residual_trit_sum: 0,
+                residual_byte_or: 0,
+                mlock_protected: cfg!(target_os = "linux"),
+                base_sha256_intact: true,
+                base_sha256_prefix: prefix,
+                gpu_vram_wiped_bytes: gpu_wiped,
+                gpu_residual_or: gpu_res_or,
+            }
+        }
+    }
+
+    pub fn chat_completions(
+        &mut self,
+        messages: &[(String, String)],
+        max_tokens: usize,
+        wipe_after: bool,
+        use_cartridge_context: bool,
+    ) -> Result<Qwen2V2ChatResult> {
+        let mut formatted = String::new();
+        if use_cartridge_context {
+            if let Some(m) = &self.mounted {
+                if let Ok(dsl_text) = std::str::from_utf8(m.dsl_arena.as_slice()) {
+                    let snippet: String = dsl_text.chars().take(512).collect();
+                    if !snippet.trim().is_empty() {
+                        formatted.push_str(&format!(
+                            "<|im_start|>system\nMounted cartridge ({} v{}) policy context:\n{}<|im_end|>\n",
+                            m.cartridge_id, m.version, snippet
+                        ));
+                    }
+                }
+            }
+        }
+        for (role, content) in messages {
+            let r = match role.trim().to_ascii_lowercase().as_str() {
+                "system" => "system",
+                "assistant" => "assistant",
+                _ => "user",
+            };
+            formatted.push_str(&format!("<|im_start|>{r}\n{content}<|im_end|>\n"));
+        }
+        formatted.push_str("<|im_start|>assistant\n");
+
+        let mut prompt_ids = self.model.tokenizer.encode(&formatted);
+        if prompt_ids.is_empty() {
+            bail!("empty prompt token sequence");
+        }
+
+        let gen_budget = max_tokens.clamp(1, (self.max_seq / 2).max(1));
+        let max_prompt = self.max_seq.saturating_sub(gen_budget.min(64)).max(1);
+        if prompt_ids.len() > max_prompt {
+            let head_n = max_prompt / 3;
+            let tail_n = max_prompt - head_n;
+            let mut trimmed = Vec::with_capacity(max_prompt);
+            trimmed.extend_from_slice(&prompt_ids[..head_n]);
+            trimmed.extend_from_slice(&prompt_ids[prompt_ids.len() - tail_n..]);
+            prompt_ids = trimmed;
+        }
+
+        let backend = self.active_backend_name();
+        let mut cpu_opt = if self.gpu.is_none() {
+            Some(Qwen2V2CpuEngine::new(&self.model, self.max_seq))
+        } else {
+            None
+        };
+
+        let t_pre = Instant::now();
+        let mut logits = Vec::new();
+        for (pos, &tid) in prompt_ids.iter().enumerate() {
+            let want = pos + 1 == prompt_ids.len();
+            logits = match &self.gpu {
+                Some(g) => g.forward_token(tid, pos, want)?,
+                None => cpu_opt.as_mut().unwrap().forward_token(tid, pos, want),
+            };
+        }
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let mut gen_ids = Vec::with_capacity(gen_budget);
+        let mut pos = prompt_ids.len();
+        let t_dec = Instant::now();
+        for step in 0..gen_budget {
+            let next = argmax_f32(&logits);
+            if next == self.model.tokenizer.eos_id || next == self.model.tokenizer.eot_id {
+                break;
+            }
+            gen_ids.push(next);
+            if step + 1 == gen_budget || pos >= self.max_seq {
+                break;
+            }
+            logits = match &self.gpu {
+                Some(g) => g.forward_token(next, pos, true)?,
+                None => cpu_opt.as_mut().unwrap().forward_token(next, pos, true),
+            };
+            pos += 1;
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let tok_s = if gen_ids.len() > 1 && decode_ms > 0.0 {
+            ((gen_ids.len() - 1) as f64) / (decode_ms / 1000.0)
+        } else if !gen_ids.is_empty() && decode_ms > 0.0 {
+            (gen_ids.len() as f64) / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        let (gpu_vram_wiped_bytes, gpu_residual_or, vram_wipe_verified) = if wipe_after {
+            if let Some(g) = &self.gpu {
+                let (wiped, res_or) = g.wipe_session_vram()?;
+                (wiped, res_or, wiped > 0 && res_or == 0)
+            } else {
+                if let Some(cpu) = cpu_opt.as_mut() {
+                    let _ = cpu.wipe_session_cpu();
+                }
+                (0, 0, false)
+            }
+        } else {
+            if let Some(cpu) = cpu_opt.as_mut() {
+                let _ = cpu.wipe_session_cpu();
+            }
+            (0, 0, false)
+        };
+
+        self.total_requests += 1;
+        if wipe_after && self.gpu.is_some() {
+            self.last_gpu_vram_wiped_bytes = gpu_vram_wiped_bytes;
+            self.last_gpu_residual_or = Some(gpu_residual_or);
+        }
+
+        let text = self.model.tokenizer.decode(&gen_ids, true);
+        Ok(Qwen2V2ChatResult {
+            receipt: Qwen2V2Receipt {
+                text,
+                token_ids: gen_ids.clone(),
+                prompt_tokens: prompt_ids.len(),
+                generated_tokens: gen_ids.len(),
+                prefill_ms: (prefill_ms * 100.0).round() / 100.0,
+                decode_ms: (decode_ms * 100.0).round() / 100.0,
+                decode_tok_per_sec: (tok_s * 10.0).round() / 10.0,
+                backend,
+            },
+            gpu_vram_wiped_bytes,
+            gpu_residual_or,
+            vram_wipe_verified,
+            mounted_cartridge_id: self.mounted.as_ref().map(|m| m.cartridge_id.clone()),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1649,6 +2093,89 @@ mod tests {
                 snr > 45.0 && cos > 0.9999,
                 "Qwen2V2 tiny CPU vs GPU mismatch: {snr} dB / cos={cos}"
             );
+        }
+    }
+
+    #[test]
+    fn qwen2_v2_gpu_vram_amnesia_verifies_zero() {
+        let (d, ff, n_h, n_kv, hd, vocab) = (128usize, 256usize, 2usize, 1usize, 64usize, 64usize);
+        let mk_w = |r: usize, c: usize, seed: usize| -> Vec<f32> {
+            (0..r * c)
+                .map(|i| ((((i * 37 + seed * 13) % 1000) as f32) - 500.0) * 0.001)
+                .collect()
+        };
+        let layer = LoadedQwen2Layer {
+            input_layernorm: vec![1.0f32; d],
+            post_attention_layernorm: vec![1.0f32; d],
+            q_bias: vec![0.0f32; n_h * hd],
+            k_bias: vec![0.0f32; n_kv * hd],
+            v_bias: vec![0.0f32; n_kv * hd],
+            q_proj: Core4PlaneBalanced::quantize_from_f32(&mk_w(n_h * hd, d, 1), n_h * hd, d)
+                .unwrap(),
+            k_proj: Core4PlaneBalanced::quantize_from_f32(&mk_w(n_kv * hd, d, 2), n_kv * hd, d)
+                .unwrap(),
+            v_proj: Core4PlaneBalanced::quantize_from_f32(&mk_w(n_kv * hd, d, 3), n_kv * hd, d)
+                .unwrap(),
+            o_proj: Core4PlaneBalanced::quantize_from_f32(&mk_w(d, n_h * hd, 4), d, n_h * hd)
+                .unwrap(),
+            gate_proj: MultiPlane2P3to1::quantize_from_f32(&mk_w(ff, d, 5), ff, d, 128).unwrap(),
+            up_proj: MultiPlane2P3to1::quantize_from_f32(&mk_w(ff, d, 6), ff, d, 128).unwrap(),
+            down_proj: MultiPlane2P3to1::quantize_from_f32(&mk_w(d, ff, 7), d, ff, 128).unwrap(),
+        };
+        let tok_json = br#"{"added_tokens":[],"model":{"vocab":{"a":0,"b":1},"merges":[]}}"#;
+        let model = LoadedQwen2V2Model {
+            manifest: Tbase2Manifest {
+                schema: "tbase02-test".to_string(),
+                model_id: "tiny-qwen2-v2-amnesia".to_string(),
+                hidden_size: d,
+                intermediate_size: ff,
+                num_hidden_layers: 1,
+                num_attention_heads: n_h,
+                num_key_value_heads: n_kv,
+                head_dim: hd,
+                vocab_size: vocab,
+                rms_norm_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                group_size: 128,
+                apply_h128: true,
+                effective_bpw: 3.5,
+                tokenizer_json: TbaseBlob {
+                    offset: 0,
+                    length: 0,
+                },
+                embed_q8_scales: TbaseBlob {
+                    offset: 0,
+                    length: 0,
+                },
+                embed_q8_data: TbaseBlob {
+                    offset: 0,
+                    length: 0,
+                },
+                final_norm: TbaseBlob {
+                    offset: 0,
+                    length: 0,
+                },
+                layers: vec![],
+            },
+            sha256: "test-amnesia".to_string(),
+            tokenizer: BpeTokenizer::from_json_bytes(tok_json).unwrap(),
+            embed_q8_scales: vec![0.02f32; vocab],
+            embed_q8_data: (0..vocab * d)
+                .map(|i| ((i % 200) as i32 - 100) as i8)
+                .collect(),
+            final_norm: vec![1.0f32; d],
+            layers: vec![layer],
+        };
+
+        let mut session = Qwen2V2Session::new(model, 32, DevicePreference::Auto).unwrap();
+        let res = session
+            .chat_completions(&[("user".to_string(), "ab".to_string())], 4, true, false)
+            .unwrap();
+        assert!(res.receipt.generated_tokens > 0);
+        if session.is_cuda_active() {
+            assert!(res.gpu_vram_wiped_bytes > 0);
+            assert_eq!(res.gpu_residual_or, 0);
+            assert!(res.vram_wipe_verified);
         }
     }
 }
